@@ -236,6 +236,7 @@ window.dispatchEvent(new Event('fbReady'));
   <div class="upload-header">
     <h2>✨ Build Deepak's Story</h2>
     <p>Upload photos & videos — saved to the cloud, available to everyone with the link</p>
+    <button onclick="loadFromCloud(true)" style="margin-top:10px;padding:7px 20px;border-radius:30px;border:1px solid #3a3a4a;background:transparent;color:var(--muted);cursor:pointer;font-size:0.82rem;font-family:inherit;" title="Force reload from Firebase">🔄 Refresh from cloud</button>
   </div>
 
   <!-- Firebase setup notice (shown when config not filled) -->
@@ -447,10 +448,21 @@ function checkConfig() {
 }
 
 // ══════════════════════════════════════════════
-// LOAD ALL MEDIA FROM CLOUD
+// LOAD ALL MEDIA FROM CLOUD  (parallel + cached)
 // ══════════════════════════════════════════════
-async function loadFromCloud() {
+let _cacheLoaded = false; // session cache flag
+
+async function loadFromCloud(forceRefresh = false) {
   if (!fbReady()) { showToast('⚠️ Firebase not configured yet'); return; }
+
+  // If already loaded this session and not forced, skip the round-trip
+  if (_cacheLoaded && !forceRefresh) {
+    updateAllBadges();
+    renderPreviews();
+    renderVideoPreviews();
+    return;
+  }
+
   showLoading('Loading memories from cloud…');
   try {
     const { storage, ref, listAll, getDownloadURL } = window._fb;
@@ -459,28 +471,43 @@ async function loadFromCloud() {
     ERAS.forEach(e => state.cloudPhotos[e] = []);
     state.cloudVideos = [];
 
-    // Load each era's photos
-    for (const era of ERAS) {
-      try {
-        const eraRef = ref(storage, `deepak50/${era}/`);
-        const result = await listAll(eraRef);
-        for (const item of result.items) {
-          const url = await getDownloadURL(item);
-          state.cloudPhotos[era].push({ url, path: item.fullPath, name: item.name });
-        }
-      } catch(e) { /* folder may not exist yet */ }
+    // ── Step 1: list ALL folders in parallel ──
+    const folderRefs = [...ERAS.map(era => ref(storage, `deepak50/${era}/`)),
+                        ref(storage, `deepak50/videos/`)];
+
+    const listResults = await Promise.allSettled(folderRefs.map(r => listAll(r)));
+
+    // ── Step 2: collect all download URL promises in one flat batch ──
+    const urlJobs = []; // { era, item } pairs
+
+    ERAS.forEach((era, i) => {
+      const result = listResults[i];
+      if (result.status === 'fulfilled') {
+        result.value.items.forEach(item => urlJobs.push({ era, item }));
+      }
+    });
+
+    // Videos
+    const vidResult = listResults[ERAS.length];
+    if (vidResult.status === 'fulfilled') {
+      vidResult.value.items.forEach(item => urlJobs.push({ era: 'videos', item }));
     }
 
-    // Load videos
-    try {
-      const vidRef = ref(storage, `deepak50/videos/`);
-      const result = await listAll(vidRef);
-      for (const item of result.items) {
-        const url = await getDownloadURL(item);
-        state.cloudVideos.push({ url, path: item.fullPath, name: item.name });
-      }
-    } catch(e) {}
+    // ── Step 3: fetch ALL download URLs in parallel ──
+    const urls = await Promise.allSettled(urlJobs.map(j => getDownloadURL(j.item)));
 
+    urls.forEach((result, i) => {
+      if (result.status !== 'fulfilled') return;
+      const { era, item } = urlJobs[i];
+      const url = result.value;
+      if (era === 'videos') {
+        state.cloudVideos.push({ url, path: item.fullPath, name: item.name });
+      } else {
+        state.cloudPhotos[era].push({ url, path: item.fullPath, name: item.name });
+      }
+    });
+
+    _cacheLoaded = true;
     updateAllBadges();
     renderPreviews();
     renderVideoPreviews();
@@ -541,6 +568,7 @@ async function handleUpload(event, era) {
   renderPreviews();
   renderVideoPreviews();
   showToast(`✅ ${completed} file(s) uploaded & saved to cloud!`);
+  _cacheLoaded = true; // keep cache valid, we already have latest state
   event.target.value = '';
 }
 
@@ -554,6 +582,7 @@ async function removePhoto(era, idx) {
   try {
     await deleteObject(ref(storage, item.path));
     state.cloudPhotos[era].splice(idx, 1);
+    _cacheLoaded = true;
     updateAllBadges();
     renderPreviews();
     showToast('🗑 Photo removed');
@@ -567,6 +596,7 @@ async function removeVideo(idx) {
   try {
     await deleteObject(ref(storage, item.path));
     state.cloudVideos.splice(idx, 1);
+    _cacheLoaded = true;
     updateAllBadges();
     renderVideoPreviews();
     showToast('🗑 Video removed');
@@ -668,10 +698,10 @@ function renderVideoPreviews() {
 // ══════════════════════════════════════════════
 // NAVIGATION
 // ══════════════════════════════════════════════
-function goTo(id) {
+function goTo(id, forceRefresh = false) {
   document.querySelectorAll('.screen').forEach(s => s.classList.remove('active'));
   document.getElementById(id).classList.add('active');
-  if (id === 'uploadScreen') loadFromCloud();
+  if (id === 'uploadScreen') loadFromCloud(forceRefresh);
   if (id !== 'showScreen') pauseShow();
 }
 
@@ -809,9 +839,12 @@ function renderAllSlides() {
 }
 
 async function beginShow() {
-  showLoading('Preparing the show…');
-  await loadFromCloud();
-  hideLoading();
+  // Use cache if available, only fetch fresh if nothing loaded yet
+  if (!_cacheLoaded) {
+    showLoading('Loading memories from cloud…');
+    await loadFromCloud(false);
+    hideLoading();
+  }
   const total = ERAS.reduce((a,e)=>a+state.cloudPhotos[e].length,0) + state.cloudVideos.length;
   if (total === 0) { showToast('📂 No media yet — please upload photos or videos first'); goTo('uploadScreen'); return; }
   buildSlides();
@@ -821,6 +854,8 @@ async function beginShow() {
   document.querySelectorAll('.screen').forEach(s=>s.classList.remove('active'));
   document.getElementById('showScreen').classList.add('active');
   setTimeout(() => { showSlide(0); playMusic(); scheduleNext(); }, 100);
+  // Preload all images in background after show starts
+  ERAS.forEach(era => state.cloudPhotos[era].forEach(p => { const img = new Image(); img.src = p.url; }));
 }
 
 function showSlide(idx) {
